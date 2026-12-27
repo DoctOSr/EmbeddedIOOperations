@@ -3,6 +3,8 @@
 #include "Operations/OperationFactory.h"
 #include "Record.h"
 #include "Config.h"
+#include <atomic>
+#include <memory>
 
 #ifndef OPERATION_RECORD_H
 #define OPERATION_RECORD_H
@@ -14,75 +16,94 @@ namespace EmbeddedIOOperations
 	protected:
 		EmbeddedIOServices::ITimerService * const _timerService;
 		OperationArchitecture::AbstractOperation * const _sampleOperation;
-		EmbeddedIOServices::Task * const _sampleTask = 0;
 		Record<state_t> _record;
 		const EmbeddedIOServices::tick_t _sampleRateTicks;
-	public:		
-        Operation_Record(EmbeddedIOServices::ITimerService * const timerService, OperationArchitecture::AbstractOperation * const sampleOperation, const float sampleRate, const uint16_t length) :
+
+		// The timer owns each one-shot callback. An outstanding callback can
+		// outlive the recorder, so detach its target on teardown.
+		struct Sampling
+		{
+			Operation_Record *volatile target;
+			EmbeddedIOServices::tick_t deadline;
+		};
+		std::shared_ptr<Sampling> _sampling;
+
+		void ScheduleSample()
+		{
+			_timerService->ScheduleCallBack([sampling = _sampling]() {
+				if (auto *target = sampling->target)
+					target->SampleOnInterval();
+			}, _sampling->deadline);
+		}
+
+		void SampleOnInterval()
+		{
+			Sample();
+			// Stay on the original grid, skipping missed periods across tick wrap.
+			const auto now = _timerService->GetTick();
+			const auto elapsed = now - _sampling->deadline;
+			_sampling->deadline = now + (_sampleRateTicks - elapsed % _sampleRateTicks);
+			ScheduleSample();
+		}
+
+	public:
+		// The serialized sampleRate is a period in seconds. Zero samples on Execute.
+		Operation_Record(EmbeddedIOServices::ITimerService *timerService, OperationArchitecture::AbstractOperation *sampleOperation, float sampleRate, uint16_t length) :
 			_timerService(timerService),
 			_sampleOperation(sampleOperation),
-			_sampleTask( sampleRate > 0 ? new EmbeddedIOServices::Task([this]() { this->Sample(); }) : 0),
 			_record(length, timerService->GetTicksPerSecond()),
-			_sampleRateTicks(sampleRate * timerService->GetTicksPerSecond())
+			_sampleRateTicks(sampleRate > 0 ? sampleRate * _record.TicksPerSecond : 0)
 		{
-			//if sample rate ticks is greater than 0 it means we sample on an interval
-			if(_sampleRateTicks > 0)
-				_timerService->ScheduleTask(_sampleTask, _timerService->GetTick() + _sampleRateTicks);
-		}
-		~Operation_Record()
-		{
-			if(_sampleTask != 0)
+			if (_sampleRateTicks && _record.Length && _record.Frames)
 			{
-				_timerService->UnScheduleTask(_sampleTask);
-				delete _sampleTask;
+				_sampling = std::make_shared<Sampling>();
+				_sampling->target = this;
+				_sampling->deadline = _timerService->GetTick() + _sampleRateTicks;
+				ScheduleSample();
 			}
-			delete _sampleOperation;
 		}
-		Record<state_t> Execute() override 
+
+		~Operation_Record() override
 		{
-			const uint16_t last = _record.Last;
-			const uint16_t length = _record.Length;
-			const EmbeddedIOServices::tick_t tick = _timerService->GetTick();
-			if(EmbeddedIOServices::ITimerService::TickLessThanTick(tick, _record.Frames[last].Tick))
+			if (_sampling)
+				_sampling->target = nullptr;
+			delete _sampleOperation;
+			free(_record.Frames);
+		}
+
+		Record<state_t> Execute() override
+		{
+			if (!_record.Length || !_record.Frames)
+				return _record;
+
+			const auto index = _record.Last;
+			std::atomic_signal_fence(std::memory_order_acquire);
+			const auto last = _record.Frames[index];
+			if (last.Valid && EmbeddedIOServices::ITimerService::TickLessThanTick(_timerService->GetTick(), last.Tick))
 			{
-				for(frameindex_t i = 0; i < length; i++)
-				{
+				for (frameindex_t i = 0; i < _record.Length; ++i)
 					_record.Frames[i].Valid = false;
-				}
 			}
 
-			//if sample rate ticks is 0 it means we sample on execute
-			if(_sampleRateTicks == 0)
-			{
+			if (!_sampleRateTicks)
 				Sample();
-			}
-			//this method cannot sample faster than the main loop speed so we have to do some calculations to acount for this
-			//else schedule the next sample
-			else if(!_sampleTask->Scheduled)
+			else if (_sampling.use_count() == 1)
 			{
-				//if nextSampleTick is before the previous Frame if valid or before tick if not valid, then set nextSampleTick to now;
-				EmbeddedIOServices::tick_t nextSampleTick = _sampleTask->ScheduledTick + _sampleRateTicks;
-				const Frame<state_t> *previousFrame = &_record.Frames[Record<state_t>::Subtract(last, 1, length)];
-				if(previousFrame->Valid)
-				{
-					if(EmbeddedIOServices::ITimerService::TickLessThanTick(nextSampleTick, previousFrame->Tick))
-						nextSampleTick = tick;
-				}
-				else if(EmbeddedIOServices::ITimerService::TickLessThanTick(nextSampleTick, tick))
-				{
-					nextSampleTick = tick;
-				}
-				_timerService->ScheduleTask(_sampleTask, nextSampleTick);
+				// A full timer queue drops the callback and its reference.
+				_sampling->deadline = _timerService->GetTick() + _sampleRateTicks;
+				ScheduleSample();
 			}
 
 			return _record;
 		}
-		void Sample() 
+
+		void Sample()
 		{
-			const uint16_t last = (_record.Last + 1) % _record.Length;
+			const frameindex_t last = (_record.Last + 1) % _record.Length;
 			_record.Frames[last].State = _sampleOperation->Execute<state_t>();
 			_record.Frames[last].Tick = _timerService->GetTick();
 			_record.Frames[last].Valid = true;
+			std::atomic_signal_fence(std::memory_order_release);
 			_record.Last = last;
 		}
 
